@@ -666,8 +666,8 @@ void AppWindow::Print(char *line) {
     SetColor(CD_NORMAL);
     DrawString(_statusLine, pos, props);
     char buildString[80];
-    sprintf(buildString, "Piggy build %s.%s.%s", PROJECT_NUMBER,
-            PROJECT_RELEASE, BUILD_COUNT);
+    snprintf(buildString, sizeof(buildString), "Piggy build %s.%s.%s",
+             PROJECT_NUMBER, PROJECT_RELEASE, BUILD_COUNT);
     pos._y = 28;
     pos._x = (40 - strlen(buildString)) / 2;
     DrawString(buildString, pos, props);
