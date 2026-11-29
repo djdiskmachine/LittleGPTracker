@@ -13,33 +13,52 @@ int jack_callback(jack_nframes_t nframes, void *arg) {
 	client->ProcessCallback(nframes) ;
 	return 0 ;
 }
-	
-static char clientName[64] ;
 
-JackClient::JackClient() {
-} ;
+// Called on a JACK thread when the server goes away. It must not block, so
+// it only sets a flag; the client is closed later, in the destructor.
+static void jack_shutdown(void *arg) {
+    JackClient *client = (JackClient *)arg;
+    client->OnShutdown();
+}
+
+JackClient::JackClient() : client_(0), shutdown_(false), processorCount_(0) {}
 
 JackClient::~JackClient() {
-	Trace::Debug("[J]: close driver") ;
-	jack_client_close (client_);
-} ;
+    Trace::Debug("[J]: close driver");
+    if (client_) {
+        jack_client_close(client_);
+    }
+};
 
 bool JackClient::Init() {
 
-	long time=System::GetInstance()->GetClock() ;
-	sprintf(clientName,"littlegptracker-%ld",time) ;
-	
-// Initialise callbacks
+    // Initialise callbacks
 
-	jack_set_error_function (jack_error);
+    jack_set_error_function(jack_error);
 
-	client_ = jack_client_new(clientName) ;
-	if (!client_) {
-		return false ;
-	}
-	jack_set_process_callback (client_, jack_callback, this);
-	return true ;
-} ;
+    // A fixed name lets JACK patchbays restore connections; the server adds
+    // a suffix if another instance already uses it. JackNoStartServer: if no
+    // server is running, fall back to the default audio driver instead of
+    // starting one.
+    jack_status_t status;
+    client_ = jack_client_open("littlegptracker", JackNoStartServer, &status);
+    if (!client_) {
+        Trace::Debug("[J]: jack_client_open failed, status 0x%x",
+                     (unsigned)status);
+        return false;
+    }
+    jack_on_shutdown(client_, jack_shutdown, this);
+    jack_set_process_callback(client_, jack_callback, this);
+    return true;
+};
+
+void JackClient::OnShutdown() {
+    // JACK runs this like a signal handler, so it only sets the flag; the
+    // UI thread reports it (see Audio::GetFailure)
+    shutdown_ = true;
+};
+
+bool JackClient::IsShutdown() { return shutdown_; };
 
 bool JackClient::Available() {
 	return client_!=0 ;
@@ -50,11 +69,24 @@ jack_client_t *JackClient::GetClient() {
 	return client_ ;
 } ;
 
+void JackClient::Insert(JackProcessor *processor) {
+    if (processorCount_ == MAX_JACK_PROCESSORS) {
+        Trace::Error("[J]: too many JACK processors");
+        return;
+    }
+    // fill the slot before publishing it to the process callback
+    processors_[processorCount_] = processor;
+    __sync_synchronize();
+    processorCount_ = processorCount_ + 1;
+}
+
+void JackClient::Insert(JackProcessor &processor) { Insert(&processor); }
+
 void JackClient::ProcessCallback(jack_nframes_t nframes) {
-     IteratorPtr<JackProcessor>it(GetIterator()) ;
-     for (it->Begin();!it->IsDone();it->Next()) {
-         JackProcessor &current=it->CurrentItem() ;
-         current.ProcessCallback(nframes) ;
-     }
-} ;
+    int count = processorCount_;
+    __sync_synchronize();
+    for (int i = 0; i < count; i++) {
+        processors_[i]->ProcessCallback(nframes);
+    }
+}
 #endif
