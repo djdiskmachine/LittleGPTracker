@@ -828,8 +828,13 @@ bool SampleInstrument::Render(int channel, fixed *buffer, int size, int flags) {
           }
         }
 
-        short *i2=i1+channelCount ;
-
+        short *i2 = i1 + channelCount;
+        // The last frame has no neighbour to interpolate with
+        short *end = (short *)wavbuf + source_->GetSize(rp->midiNote_) * channelCount;
+        if (i2 >= end) { // Prevents crashes when accidentally reading outside sample
+            i2 = i1;
+        }
+		
 				if (filtering) 
         {
 					fltSpeedPtr=fltSpeed ;
