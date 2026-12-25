@@ -18,8 +18,14 @@ SDLAudioDriverThread::SDLAudioDriverThread(SDLAudioDriver *driver) {
 bool SDLAudioDriverThread::Execute() {
     while (!shouldTerminate()) {
         semaphore_->Wait();
-        driver_->OnNewBufferNeeded();
-    };
+        // Refill to the target, so a missed wake up can't shrink the queue
+        int target = driver_->GetTargetCount();
+        for (int i = 0; i < target && !shouldTerminate() &&
+                        driver_->GetQueuedCount() < target;
+             i++) {
+            driver_->OnNewBufferNeeded();
+        }
+    }
     SysSemaphore *semaphore = semaphore_;
     semaphore_ = 0;
     delete semaphore;
@@ -164,13 +170,18 @@ void SDLAudioDriver::OnChunkDone(Uint8 *stream, int len) {
         // then get next queued buffer and copy data from it
 
         if (pool_[poolPlayPosition_].buffer_ == 0) {
-            // Use fragSize_ instead of len! miniBlank_ is only allocated to
-            // fragSize_. Using len causes a buffer over-read if SDL requests a
-            // larger chunk.
             SYS_MEMCPY(mainBuffer_ + bufferSize_ - bufferPos_, miniBlank_,
                        fragSize_);
             bufferSize_ = bufferSize_ - bufferPos_ + fragSize_;
             bufferPos_ = 0;
+
+            // Stay on this slot, it is where the next buffer will arrive
+            if (thread_) {
+                thread_->Notify();
+            }
+            onAudioBufferTick();
+            MidiService::GetInstance()->Flush();
+            continue;
         } else {
 
             memcpy(mainBuffer_ + bufferSize_ - bufferPos_,
@@ -187,14 +198,12 @@ void SDLAudioDriver::OnChunkDone(Uint8 *stream, int len) {
 
             pool_[poolPlayPosition_].buffer_ = 0;
         }
-        // Tick the engine and flush MIDI for every logical audio block
-        // processed. This ensures consistent timing for application logic and
-        // MIDI output, even during underruns where silence is played.
+        // Tick the engine and flush MIDI for every logical audio block.
+        // The underrun branch above does the same for silence.
         onAudioBufferTick();
         MidiService::GetInstance()->Flush();
 
-        // Advance poolPlayPosition_ and notify the thread after consuming
-        // a logical chunk, regardless of whether it was real data or silence.
+        // Advance and notify only after consuming real data.
         poolPlayPosition_ = (poolPlayPosition_ + 1) % SOUND_BUFFER_COUNT;
         if (thread_) {
             thread_->Notify();
