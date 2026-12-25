@@ -18,8 +18,14 @@ SDLAudioDriverThread::SDLAudioDriverThread(SDLAudioDriver *driver) {
 bool SDLAudioDriverThread::Execute() {
     while (!shouldTerminate()) {
         semaphore_->Wait();
-        driver_->OnNewBufferNeeded();
-    };
+        // Refill to the target, so a missed wake up can't shrink the queue
+        int target = driver_->GetTargetCount();
+        for (int i = 0; i < target && !shouldTerminate() &&
+                        driver_->GetQueuedCount() < target;
+             i++) {
+            driver_->OnNewBufferNeeded();
+        }
+    }
     SysSemaphore *semaphore = semaphore_;
     semaphore_ = 0;
     delete semaphore;
