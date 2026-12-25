@@ -4,3 +4,7 @@ TabWidth: 4
 UseTab: Never
 SpaceBeforeParens: ControlStatements
 SpacesInParentheses: false
+ReflowComments: false
+SortIncludes: false
+FixNamespaceComments: false
+AllowShortFunctionsOnASingleLine: InlineOnly

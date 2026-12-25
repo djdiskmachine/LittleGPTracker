@@ -1,49 +1,83 @@
-#!/bin/sh
+#!/usr/bin/env python3
+"""Format only the lines you changed; neighbouring lines are never touched.
 
-STAGED_FILES=$(git diff --cached --name-only --diff-filter=ACM | grep -iE '\.(cpp|h|c|hpp)$')
+  hook:     cp pre-commit .git/hooks/
+  CI check: ./pre-commit origin/master
+"""
+import difflib, re, subprocess, sys
+import xml.etree.ElementTree as ET
 
-if [ -z "$STAGED_FILES" ]; then
-  exit 0
-fi
+def run(*cmd, data=None):
+    return subprocess.run(cmd, input=data, stdout=subprocess.PIPE, check=True).stdout
 
-NEEDS_FORMATTING=0
+def changed_lines(path, diff_args):
+    diff = run("git", "diff", "-U0", *diff_args, "--", path)
+    lines = set()
+    for start, count in re.findall(rb"^@@ \S+ \+(\d+)(?:,(\d+))? @@", diff, re.M):
+        # count 0 = pure deletion, nothing to format
+        lines.update(range(int(start), int(start) + int(count or 1)))
+    return lines
 
-# Run clang-format on the changed lines of each staged file
-for FILE in $STAGED_FILES; do
-  echo Formatting "$FILE" ...
-  # Format the originally staged changed lines
-  CHANGED_LINES=$(git diff --cached -U0 -- "$FILE" | grep -E '^@@' | awk '{print $3}' | cut -d',' -f1)
+def edits(path, src, *args):
+    """clang-format's whitespace edits as (offset, length, text), back to front."""
+    xml = run("clang-format", "--output-replacements-xml",
+              f"--assume-filename={path}", *args, data=src)
+    for r in reversed(ET.fromstring(xml or "<x/>").findall("replacement")):
+        yield int(r.get("offset")), int(r.get("length")), (r.text or "").encode()
 
-  for LINE in $CHANGED_LINES; do
-    LINE_START=$(echo "$LINE" | cut -d'+' -f2)
-    [ -z "$LINE_START" ] && continue
-    clang-format -i --lines="$LINE_START:$LINE_START" "$FILE"
-  done
+def line_of(src, off):
+    return src.count(b"\n", 0, off) + 1
 
-  # clang-format can cascade into adjacent lines; loop until the file stabilises
-  MAX_ITER=10
-  ITER=0
-  while [ $ITER -lt $MAX_ITER ]; do
-    PREV=$(cksum "$FILE")
-    NEW_LINES=$(git diff -U0 -- "$FILE" | grep -E '^@@' | awk '{print $3}' | cut -d',' -f1)
-    for LINE in $NEW_LINES; do
-      LINE_START=$(echo "$LINE" | cut -d'+' -f2)
-      [ -z "$LINE_START" ] && continue
-      clang-format -i --lines="$LINE_START:$LINE_START" "$FILE"
-    done
-    [ "$(cksum "$FILE")" = "$PREV" ] && break
-    ITER=$((ITER + 1))
-  done
+def drop_semicolons(path, src, changed):
+    """Remove the stray ';' after a function body, on changed lines only."""
+    style = "--style={BasedOnStyle: LLVM, RemoveSemicolon: true, SortIncludes: false}"
+    for off, length, _ in edits(path, src, style):
+        old = src[off:off + length]
+        if old.strip() == b";" and line_of(src, off + old.index(b";")) in changed:
+            src = src[:off] + old.replace(b";", b"") + src[off + length:]
+    return src
 
-  if ! git diff --quiet "$FILE"; then
-    NEEDS_FORMATTING=1
-    echo "$FILE"
-  fi
-done
+def format_lines(path, src, changed):
+    """Format changed lines. This also fixes 'foo ;' on them."""
+    if not changed:
+        return src
+    ranges = [f"--lines={n}:{n}" for n in sorted(changed)]
+    out = src
+    for off, length, new in edits(path, src, "--sort-includes=0", *ranges):
+        # Joining lines is only allowed when both of them were changed
+        joins = new.count(b"\n") < src[off:off + length].count(b"\n")
+        if line_of(src, off + length) in changed and (
+                line_of(src, off) in changed or not joins):
+            out = out[:off] + new + out[off + length:]
+    # Safety net: only whitespace may differ
+    squash = lambda b: b"".join(re.sub(rb"\\\r?\n", b"", b).split())
+    if squash(out) != squash(src):
+        print(f"{path}: skipped, formatting would change more than whitespace")
+        return src
+    return out
 
-if [ $NEEDS_FORMATTING -eq 1 ]; then
-  echo "The above files were auto-formatted. Please review and commit again."
-  exit 1
-fi
-
-exit 0
+base = sys.argv[1] if len(sys.argv) > 1 else None
+diff_args = [f"{base}...HEAD"] if base else ["--cached"]
+names = run("git", "diff", "--name-only", "-z", "--diff-filter=ACMR", *diff_args)
+failed = False
+for path in names.decode().split("\0"):
+    if path.startswith("sources/Externals/"):  # third-party code
+        continue
+    if not path.lower().endswith((".c", ".cpp", ".h", ".hpp")):
+        continue
+    src = run("git", "show", f"{'HEAD' if base else ''}:{path}")
+    changed = changed_lines(path, diff_args)
+    out = format_lines(path, drop_semicolons(path, src, changed), changed)
+    if out == src:
+        continue
+    failed = True
+    # Only rewrite the file if it has no unstaged edits to lose
+    if not base and subprocess.run(["git", "diff", "--quiet", "--", path]).returncode == 0:
+        with open(path, "wb") as f:
+            f.write(out)
+        print(f"{path}: formatted, review and 'git add' it")
+    else:
+        sys.stdout.writelines(difflib.unified_diff(
+            src.decode(errors="replace").splitlines(True),
+            out.decode(errors="replace").splitlines(True), path, path))
+sys.exit(1 if failed else 0)
