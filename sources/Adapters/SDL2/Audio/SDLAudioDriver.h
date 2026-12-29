@@ -22,6 +22,14 @@ class SDLAudioDriverThread : public SysThread {
 
 class SDLAudioDriver : public AudioDriver {
   public:
+    int GetUnderrunCount() const { return underruns_; }
+    int GetQueuedCount() const {
+        return (poolQueuePosition_ - poolPlayPosition_ + SOUND_BUFFER_COUNT) %
+               SOUND_BUFFER_COUNT;
+    }
+    int GetTargetCount() const {
+        return settings_.preBufferCount_ > 2 ? settings_.preBufferCount_ : 2;
+    }
     SDLAudioDriver(AudioSettings &settings);
     virtual ~SDLAudioDriver();
 
@@ -38,6 +46,7 @@ class SDLAudioDriver : public AudioDriver {
     void OnChunkDone(Uint8 *stream, int len);
 
   private:
+    volatile int underruns_ = 0;
     int fragSize_; // Actual fragsize used by the driver
     char *unalignedMain_;
     char *mainBuffer_;

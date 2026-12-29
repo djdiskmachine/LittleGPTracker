@@ -500,7 +500,9 @@ void SDLGUIWindowImp::Flush() {
 void SDLGUIWindowImp::ProcessExpose() {
     // Expose and resize events will cause a new surface to be needed.
     surface_ = SDL_GetWindowSurface(window_);
-    _window->Update();
+    _window->ForceFullRedraw(); // surface re-acquired: force full bitmap+char
+                                // redraw
+    _window->Update() ;
 }
 
 void SDLGUIWindowImp::ProcessQuit() {
