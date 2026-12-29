@@ -9,14 +9,12 @@ extern "C" {
 JNIEXPORT void JNICALL
 Java_net_djdiskmachi_lgpt_1android_LgptSDLActivity_invalidateScreen(
     JNIEnv *env, jobject thiz) {
-    Application *app = Application::GetInstance();
-    if (app) {
-        AppWindow *appWindow = static_cast<AppWindow *>(app->GetWindow());
-        if (appWindow) {
-            appWindow->SetDirty();
-        }
+    // Handled on the SDL thread: new surface, full redraw
+    SDL_Event event = {};
+    event.type = SDL_WINDOWEVENT;
+    event.window.event = SDL_WINDOWEVENT_SIZE_CHANGED;
+    SDL_PushEvent(&event);
     }
-}
-}
+    }
 
 #endif // __ANDROID__
