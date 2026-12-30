@@ -30,6 +30,24 @@ int SampleInstrument::lastMidiNote_[SONG_CHANNEL_COUNT]= {
 
 #define KRATE_SAMPLE_COUNT 100
 
+// Fastest travel through a sample, in frames per output frame. Leaves headroom
+// so that adding speed to position cannot overflow a 'fixed'.
+#define MAX_SAMPLE_SPEED 32767.0f
+
+static inline int clampInt(int v, int lo, int hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+static inline fixed clampSpeed(float speed) {
+    return fl2fp(speed > MAX_SAMPLE_SPEED ? MAX_SAMPLE_SPEED : speed);
+}
+
+static inline fixed mulSpeed(fixed a, fixed b) {
+    long long v = ((long long)a * (long long)b) >> FIXED_SHIFT;
+    const long long limit = (long long)MAX_SAMPLE_SPEED << FIXED_SHIFT;
+    return (fixed)(v > limit ? limit : v);
+}
+
 SampleInstrument::SampleInstrument() {
 
 // Initialize instruments settings
@@ -199,19 +217,21 @@ bool SampleInstrument::Start(int channel, unsigned char midinote, int flags) {
 		 return false ;
 	 } ;
 	 rp->channelCount_=source_->GetChannelCount(rp->midiNote_) ;
+     rp->sampleSize_ = source_->GetSize(rp->midiNote_);
+     if (rp->sampleSize_<=0) return false ;
 
 	 int rootNote=(rootNote_->GetInt()-60)+source_->GetRootNote(rp->midiNote_) ;
 
 	 rp->volume_=rp->baseVolume_=i2fp(volume_->GetInt()) ;
 	 rp->attenuate_=i2fp(attenuate_->GetInt()) ;
 
-	 rp->pan_=rp->basePan_=i2fp(pan_->GetInt()) ;
+     rp->pan_ = rp->basePan_ = i2fp(clampInt(pan_->GetInt(), 0, 0xFE));
 
-	 if (!source_->IsMulti()) {
-		 rp->rendLoopStart_=loopStart_->GetInt();
+     if (!source_->IsMulti()) {
+         rp->rendLoopStart_=loopStart_->GetInt();
  		 rp->rendLoopEnd_=loopEnd_->GetInt() ;
-	 } else {
-		 long start=source_->GetLoopStart(rp->midiNote_)  ;
+     } else {
+         long start=source_->GetLoopStart(rp->midiNote_)  ;
 		 if (start>0) {
 			 rp->rendLoopStart_=source_->GetLoopStart(rp->midiNote_); // hack at the moment
 			 rp->rendLoopEnd_=source_->GetLoopEnd(rp->midiNote_) ;
@@ -221,7 +241,11 @@ bool SampleInstrument::Start(int channel, unsigned char midinote, int flags) {
 			 rp->rendLoopEnd_=source_->GetSize(rp->midiNote_) ; // hack at the moment
 			 loopMode_->SetInt(SILM_ONESHOT) ;
 		 } ;
-	 } 
+     }
+     // Loop points may come from a project saved with a longer sample
+     rp->rendLoopStart_ = clampInt(rp->rendLoopStart_, 0, rp->sampleSize_ - 1);
+     rp->rendLoopEnd_ = clampInt(rp->rendLoopEnd_, 0, rp->sampleSize_);
+
      SampleInstrumentLoopMode loopmode=(SampleInstrumentLoopMode)loopMode_->GetInt() ;
 
 /*	 if (loopmode==SILM_OSCFINE) {
@@ -248,8 +272,9 @@ bool SampleInstrument::Start(int channel, unsigned char midinote, int flags) {
              // if instrument sampled below 44.1Khz, should
              // travel slower in sample
 
-             rp->rendFirst_ =
-                 (isSliced) ? rp->rendLoopStart_ : start_->GetInt();
+             rp->rendFirst_ = (isSliced) ? rp->rendLoopStart_
+                                         : clampInt(start_->GetInt(), 0,
+                                                    rp->sampleSize_ - 1);
              rp->position_ = float(rp->rendFirst_);
              rp->baseSpeed_ =
                  fl2fp(source_->GetSampleRate(rp->midiNote_) / driverRate);
@@ -272,7 +297,7 @@ bool SampleInstrument::Start(int channel, unsigned char midinote, int flags) {
                      rp->reverse_ = true;
                      length = -length;
                  };
-                 rp->baseSpeed_ = fl2fp((freq * length) / driverRate);
+                 rp->baseSpeed_ = clampSpeed((freq * length) / driverRate);
                  rp->rendFirst_ = rp->rendLoopStart_;
 
                  if (cleanstart) {
@@ -289,11 +314,11 @@ bool SampleInstrument::Start(int channel, unsigned char midinote, int flags) {
 			} ;
 			SyncMaster *sm=SyncMaster::GetInstance() ;
 			int sampleCount=int(sm->GetTickSampleCount()) ;
-			sampleCount*=(6*16) ; 
-			rp->baseSpeed_=fl2fp(length/float(sampleCount)) ;
-      rp->rendFirst_ = rp->rendLoopStart_;
-      if (cleanstart) {
-        rp->position_= float(rp->rendFirst_);
+            sampleCount *= (6 * 16);
+            rp->baseSpeed_ = clampSpeed(length / float(sampleCount));
+            rp->rendFirst_ = rp->rendLoopStart_;
+            if (cleanstart) {
+                rp->position_ = float(rp->rendFirst_);
       }
       break ;
         }
@@ -314,7 +339,7 @@ bool SampleInstrument::Start(int channel, unsigned char midinote, int flags) {
     }
 
     fixed freqFactor=fl2fp(float(pow(2.0,(offset+fineTune)/12.0))) ;
-	rp->baseSpeed_=fp_mul(rp->baseSpeed_,freqFactor) ;
+    rp->baseSpeed_ = mulSpeed(rp->baseSpeed_, freqFactor);
     rp->speed_=rp->baseSpeed_ ;
     
   // Init k rate counter
@@ -332,8 +357,9 @@ bool SampleInstrument::Start(int channel, unsigned char midinote, int flags) {
 	rp->feedbackIn_=0 ;
 	rp->feedbackMode_=FB_NONE ;
 
-	rp->baseFbTun_=rp->fbTun_=fl2fp(fbTune_->GetInt()/255.0f) ; 
-	rp->baseFbMix_=rp->fbMix_=fl2fp(fbMix_->GetInt()/255.0f) ; 
+    rp->baseFbTun_ = rp->fbTun_ =
+        fl2fp(clampInt(fbTune_->GetInt(), 0, 0xFF) / 255.0f);
+    rp->baseFbMix_=rp->fbMix_=fl2fp(fbMix_->GetInt()/255.0f) ; 
 
   // If we do a clean start (there was a instr number on the line)
 
@@ -358,16 +384,16 @@ bool SampleInstrument::Start(int channel, unsigned char midinote, int flags) {
 
 	// Init crush params
 
-		rp->crush_=crush_->GetInt() ;
-		rp->drive_=drive_->GetInt() ;
+        rp->crush_ = clampInt(crush_->GetInt(), 1, 16);
+        rp->drive_=drive_->GetInt() ;
 
 	// Init downsampling
 
-		rp->downsample_=downsample_->GetInt() ;
+        rp->downsample_ = clampInt(downsample_->GetInt(), 0, 8);
 
-		// Disable all updaters for new voice
-		
-		std::vector<I_SRPUpdater *>::iterator it ;
+        // Disable all updaters for new voice
+
+        std::vector<I_SRPUpdater *>::iterator it ;
 
 		for (it=rp->updaters_.begin();it!=rp->updaters_.end();it++) {
 			I_SRPUpdater *current=*it ;
@@ -416,40 +442,41 @@ void SampleInstrument::updateFeedback(renderParams *rp) {
 
 	 SampleInstrumentLoopMode loopMode=(SampleInstrumentLoopMode)loopMode_->GetInt() ;
 
-	 if (rp->fbMix_!=0) {
-		int offset=fp2i(fp_mul(rp->fbTun_,fl2fp(255.0f))) ;
-		
-		switch(loopMode) {
-			case SILM_ONESHOT:
-			case SILM_LOOP:
-            case SILM_LOOP_PINGPONG:
-            case SILM_LOOPSYNC:
-                rp->feedbackMode_ = FB_ADD;
-                if (offset < 0x80) {
-                    offset = FB_BUFFER_LENGTH - offset - 1;
-                } else {
-                    offset = FB_BUFFER_LENGTH - offset * 10 - 1;
-                }
-                break;
-			case SILM_OSC:
-//			case SILM_OSCFINE:
-				if (offset<0x80) {
-					offset=FB_BUFFER_LENGTH-offset-1 ;
-					rp->feedbackMode_=FB_ADD ;
-				} else {
-					offset=FB_BUFFER_LENGTH-(0x100-offset) ;
-					rp->feedbackMode_=FB_SUB ;
-				}
-				break ;
-			case SILM_LAST:
-				NAssert(0) ;
-				break ;
-		}
-		rp->feedbackOut_=rp->feedbackIn_+offset ;
-		if (rp->feedbackOut_>=FB_BUFFER_LENGTH) {
-			rp->feedbackOut_-=FB_BUFFER_LENGTH ;
-		}
-	} ;
+     if (rp->fbMix_ != 0) {
+         int offset =
+             clampInt(fp2i(fp_mul(rp->fbTun_, fl2fp(255.0f))), 0, 0xFF);
+
+         switch (loopMode) {
+         case SILM_ONESHOT:
+         case SILM_LOOP:
+         case SILM_LOOP_PINGPONG:
+         case SILM_LOOPSYNC:
+             rp->feedbackMode_ = FB_ADD;
+             if (offset < 0x80) {
+                 offset = FB_BUFFER_LENGTH - offset - 1;
+             } else {
+                 offset = FB_BUFFER_LENGTH - offset * 10 - 1;
+             }
+             break;
+         case SILM_OSC:
+             //			case SILM_OSCFINE:
+             if (offset < 0x80) {
+                 offset = FB_BUFFER_LENGTH - offset - 1;
+                 rp->feedbackMode_ = FB_ADD;
+             } else {
+                 offset = FB_BUFFER_LENGTH - (0x100 - offset);
+                 rp->feedbackMode_ = FB_SUB;
+             }
+             break;
+         case SILM_LAST:
+             NAssert(0);
+             break;
+         }
+         rp->feedbackOut_ = rp->feedbackIn_ + offset;
+         if (rp->feedbackOut_ >= FB_BUFFER_LENGTH) {
+             rp->feedbackOut_ -= FB_BUFFER_LENGTH;
+         }
+     };
 }
 
 // Size in samples
@@ -508,8 +535,8 @@ bool SampleInstrument::Render(int channel, fixed *buffer, int size, int flags) {
 					current->UpdateSRP(rup) ;
 				}
 
-				rp->volume_=rp->baseVolume_+rup.volumeOffset_ ;
-				rp->speed_=fp_mul(rp->baseSpeed_,rup.speedOffset_) ;
+                rp->volume_ = rp->baseVolume_ + rup.volumeOffset_;
+                rp->speed_=mulSpeed(rp->baseSpeed_,rup.speedOffset_) ;
 				rp->pan_=rp->basePan_+rup.panOffset_ ;
             }
 
@@ -525,6 +552,9 @@ bool SampleInstrument::Render(int channel, fixed *buffer, int size, int flags) {
                     if (rp->position_ < 0) {
                         rp->position_ = 0;
                     };
+                    if (rp->position_ > rp->sampleSize_ - 1) {
+                        rp->position_ = float(rp->sampleSize_ - 1);
+                    }
                     rp->retrigCount_ = rp->retrigLoop_;
                 }
             rp->retrigCount_-- ;
@@ -576,10 +606,10 @@ bool SampleInstrument::Render(int channel, fixed *buffer, int size, int flags) {
 		fixed volfactor=fp_mul(rp->volume_,volscale) ;
 
 		// Filter attenuate
-		fixed fpattenuate=fp_mul(rp->attenuate_,volscale) ;
+        fixed fpattenuate = fp_mul(rp->attenuate_, volscale);
 
-	  int pan=fp2i(rp->pan_) ;
-		fixed fixedpanl=panlaw[pan] ;
+        int pan = clampInt(fp2i(rp->pan_), 0, 0xFE);
+        fixed fixedpanl=panlaw[pan] ;
 		fixed fixedpanr=panlaw[254-pan] ;
 
 		// filter constants
@@ -646,9 +676,11 @@ bool SampleInstrument::Render(int channel, fixed *buffer, int size, int flags) {
 
 		fixed *fltSpeedPtr=0 ;
 		fixed *fltDelayPtr=0 ;
-		fixed *fltHeightPtr=0 ;
+        fixed *fltHeightPtr = 0;
 
-    short *dsBasePtr = ((short *)wavbuf) + rp->rendFirst_* channelCount;
+        short *firstFrame = (short *)wavbuf;
+        short *lastFrame = firstFrame + (rp->sampleSize_ - 1) * channelCount;
+        short *dsBasePtr = ((short *)wavbuf) + rp->rendFirst_ * channelCount;
        
 		while (count>0) {
 
@@ -774,10 +806,10 @@ bool SampleInstrument::Render(int channel, fixed *buffer, int size, int flags) {
 							I_SRPUpdater *current=*it ;
 							current->UpdateSRP(rup) ;
 						}
-						
-						rp->volume_=rp->baseVolume_+rup.volumeOffset_ ;
-						rp->pan_=rp->basePan_+rup.panOffset_ ;
-						rp->speed_=fp_mul(rp->baseSpeed_,rup.speedOffset_) ;
+
+                        rp->volume_ = rp->baseVolume_ + rup.volumeOffset_;
+                        rp->pan_=rp->basePan_+rup.panOffset_ ;
+						rp->speed_=mulSpeed(rp->baseSpeed_,rup.speedOffset_) ;
 						rp->cutoff_=rp->baseFCut_+rup.cutOffset_ ;
 						rp->reso_=rp->baseFRes_+rup.resOffset_ ;
 						rp->fbMix_=rp->baseFbMix_+rup.fbMixOffset_ ;
@@ -792,9 +824,9 @@ bool SampleInstrument::Render(int channel, fixed *buffer, int size, int flags) {
 						feedbackPick=feedback_[channel]+rp->feedbackOut_*2 ;
 						feedbackEta=fp_mul(rp->fbMix_,fl2fp(4.0f));
 
-						volfactor=fp_mul(rp->volume_,volscale) ;
-						fpattenuate=fp_mul(rp->attenuate_,volscale) ;
-						pan=fp2i(rp->pan_) ;
+                        volfactor = fp_mul(rp->volume_, volscale);
+                        fpattenuate=fp_mul(rp->attenuate_,volscale) ;
+						pan=clampInt(fp2i(rp->pan_),0,0xFE) ;
 						fixed fixedpanl=panlaw[pan] ;
 						fixed fixedpanr=panlaw[254-pan] ;
 
@@ -820,15 +852,16 @@ bool SampleInstrument::Render(int channel, fixed *buffer, int size, int flags) {
 #else
 	          i1 =(short *)(((unsigned int)input)&dsMask);
 #endif
-	        }
-          else
-	        {
-            unsigned int distance = (unsigned int)(input - dsBasePtr) /channelCount;
-            i1 = dsBasePtr+(distance&dsMask)*channelCount ;
-          }
+            } else {
+                int distance = (int)(input - dsBasePtr) / channelCount;
+                i1 = dsBasePtr + (distance & (int)dsMask) * channelCount;
+            }
         }
 
-        short *i2=i1+channelCount ;
+        if (i1 < firstFrame)
+            i1 = firstFrame;
+        if (i1 > lastFrame) i1 = lastFrame;
+        short *i2 = (i1 < lastFrame) ? i1 + channelCount : i1;
 
 				if (filtering) 
         {
@@ -1116,11 +1149,16 @@ void SampleInstrument::ProcessCommand(int channel,FourCC cc,ushort value) {
             (SampleInstrumentLoopMode)loopMode_->GetInt();
         bool dragPlayhead = (loopmode != SILM_OSC);
 
+        // In reverse the window runs from loop end up to loop start
+        bool backward = rp->rendLoopStart_ > rp->rendLoopEnd_;
+        int low = backward ? rp->rendLoopEnd_ : rp->rendLoopStart_;
+        int high = backward ? rp->rendLoopStart_ + 1 : rp->rendLoopEnd_;
+
         if (value > 0x8000) {
             // Backward shift (two's complement): 0xFFFF = -1, 0x8001 = -32767
             int shift = (int)(0x10000 - value);
-            if (shift > rp->rendLoopStart_) { // Don't push start below sample 0
-                shift = rp->rendLoopStart_;
+            if (shift > low) { // Don't push the window below sample 0
+                shift = low;
             }
             rp->rendLoopEnd_ -= shift;
             rp->rendLoopStart_ -= shift;
@@ -1128,13 +1166,13 @@ void SampleInstrument::ProcessCommand(int channel,FourCC cc,ushort value) {
                 rp->position_ -= shift;
             }
         } else if (value > 0) { // LPOF 0000 is a no-op
-            int sampleSize = source_->GetSize(rp->midiNote_);
+            int sampleSize = rp->sampleSize_;
             int shift = (int)value;
-            // Clamp so rendLoopEnd_ doesn't escape the sample. When the window
+            // Clamp so the window doesn't escape the sample. When the window
             // hits the end, further forward LPOFs become no-ops — the loop is
             // parked at the boundary until something resets it.
-            if (rp->rendLoopEnd_ + shift >= sampleSize) {
-                shift = sampleSize - rp->rendLoopEnd_;
+            if (high + shift >= sampleSize) {
+                shift = sampleSize - high;
             }
             if (shift > 0) {
                 rp->rendLoopEnd_ += shift;
@@ -1144,12 +1182,19 @@ void SampleInstrument::ProcessCommand(int channel,FourCC cc,ushort value) {
                 }
             }
         }
+        // The playhead may sit outside the window it was dragged with
+        if (rp->position_ < 0) {
+            rp->position_ = 0;
+        }
+        if (rp->position_ > rp->sampleSize_ - 1) {
+            rp->position_ = float(rp->sampleSize_ - 1);
+        }
         break;
     }
     case I_CMD_PLOF: {
         if (!source_)
             return;
-        int wavSize = source_->GetSize(rp->midiNote_);
+        int wavSize = rp->sampleSize_;
         float chkSize = wavSize / 256.0f;
         int absShft = value >> 8;
         if (absShft != 0) {
@@ -1477,8 +1522,8 @@ bool SampleInstrument::IsEmpty() {
 } ;
 
 int SampleInstrument::GetTable() {
-	int result=table_->GetInt() ;
-	if (result>TABLE_COUNT) {
+    int result = table_->GetInt();
+    if (result>=TABLE_COUNT) {
 		return VAR_OFF ;
 	}
 	return result ;

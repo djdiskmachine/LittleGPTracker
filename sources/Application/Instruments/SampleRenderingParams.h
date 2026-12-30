@@ -16,8 +16,9 @@ struct renderParams {
 
 	void *sampleBuffer_ ; // wavdata
 	int channelCount_ ;
+    int sampleSize_; // frames in sampleBuffer_
 
-	int krateCount_ ;   // K-rate counter
+    int krateCount_;    // K-rate counter
     float position_;    // Position in the sample stream
     int rendFirst_;     // position of the first sample (can be either start or loop depending on the mode)
     int rendLoopStart_ ;// Loop start position
